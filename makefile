@@ -27,7 +27,7 @@ img-push: img
 	@packages/client-patch/publish-oh2p-release.sh
 
 # 使用 Buildx 构建并直接推送 amd64/arm64 镜像清单。
-docker-migpt:
+p:
 	@set -e; \
 	if ! docker buildx inspect "$(BUILDER)" >/dev/null 2>&1; then \
 		echo "创建 Buildx 构建器：$(BUILDER)"; \
