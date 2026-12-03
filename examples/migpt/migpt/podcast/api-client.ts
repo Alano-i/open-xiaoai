@@ -101,7 +101,7 @@ export class PodcastApiClient {
     return this.request<Episode | null>(`/api/integrations/migpt/v1/playback/${encodeURIComponent(episodeId)}/${direction}`);
   }
 
-  /** 在指定 podcast_id 版本内解析单集（同源内解析，避免同名播客串书）。 */
+  /** 在指定 podcast_id 版本内解析单集（同源内解析，避免同名播客串书）；404 返回 undefined，网络/5xx 故障照常抛出。 */
   async resolvePodcastEpisode(podcastId: string, season?: number, episode?: number): Promise<Episode | undefined> {
     const query = (targetEpisode?: number) => {
       const params = new URLSearchParams({ podcast_id: podcastId });
@@ -113,15 +113,21 @@ export class PodcastApiClient {
       return await query(episode);
     } catch (error) {
       const status = (error as { status?: number })?.status;
-      if (status === 404 && season && episode && episode < 100) {
+      if (status !== 404) throw error;
+      if (season && episode && episode < 100) {
         // 与 resolveEpisode 保持一致：兼容 RSS 用全局编号（如第 5 季第 3 集记为 503）的情况。
         const fallbackEpisode = season === 1 ? episode : season * 100 + episode;
         if (fallbackEpisode !== episode) {
-          const fallback = await query(fallbackEpisode);
-          return { ...fallback, episode };
+          try {
+            const fallback = await query(fallbackEpisode);
+            return { ...fallback, episode };
+          } catch (fallbackError) {
+            if ((fallbackError as { status?: number })?.status === 404) return undefined;
+            throw fallbackError;
+          }
         }
       }
-      throw error;
+      return undefined;
     }
   }
 

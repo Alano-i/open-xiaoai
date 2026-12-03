@@ -134,8 +134,8 @@ export class ControlServer {
       return this.forwardPodsuite(response, () => this.controller.suggestPodcasts(query));
     }
     if (url.pathname === "/api/migpt/v1/episodes/resolve" && request.method === "GET") {
-      const podcastId = (url.searchParams.get("podcast_id") || "").trim();
-      if (!podcastId) return this.json(response, 400, { error: "缺少必填参数 podcast_id" });
+      const podcastId = url.searchParams.get("podcast_id") || "";
+      if (!podcastId.trim()) return this.json(response, 400, { error: "缺少必填参数 podcast_id" });
       const parsePositiveInt = (raw: string | null): number | undefined | null => {
         if (raw === null || raw.trim() === "") return undefined;
         const num = Number(raw);

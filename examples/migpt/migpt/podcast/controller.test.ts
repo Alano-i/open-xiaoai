@@ -1,7 +1,7 @@
 /** 播客控制器在 OH2P 音乐上下文下的断点续播回归测试。 */
 import assert from "node:assert/strict";
 import test from "node:test";
-import type { PodcastApiClient } from "./api-client.js";
+import { PodcastApiClient } from "./api-client.js";
 import { PodcastController, type PodcastSpeaker } from "./controller.js";
 import type { Episode, Progress } from "./types.js";
 
@@ -784,4 +784,182 @@ test("跨书同名重号直接播放排首位版本；同书多季重号仍追�
   assert.equal(answered.handled, true);
   assert.equal(controller.current?.episode_id, sameBookS5.episode_id);
   assert.deepEqual(resolvedByPodcast, [["podcast-multi-season", 5, 503]]);
+});
+
+
+test("resolvePodcastEpisode 区分 404 未找到与网络/5xx 故障，控制器给出对应提示", async () => {
+  const originalFetch = globalThis.fetch;
+  const requestedUrls: string[] = [];
+  let mode: "404" | "404-fallback" | "500" = "404";
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = String(input);
+    requestedUrls.push(url);
+    if (mode === "404") {
+      return new Response(JSON.stringify({ message: "未找到该集" }), { status: 404 });
+    }
+    if (mode === "404-fallback") {
+      if (url.includes("episode=503")) {
+        return new Response(JSON.stringify({
+          data: {
+            episode_id: "ep-503",
+            podcast_id: "pod-1",
+            podcast_title: "测试书",
+            title: "第503集",
+            season: 5,
+            episode: 503,
+            audio_url: "https://example.com/503.mp3",
+          },
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ message: "not found" }), { status: 404 });
+    }
+    return new Response(JSON.stringify({ message: "internal error" }), { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const client = new PodcastApiClient({ baseUrl: "http://podsuite.local" });
+    // 404（含全局集号回退均 404）返回 undefined
+    assert.equal(await client.resolvePodcastEpisode("pod-1", 5, 3), undefined);
+    assert.equal(requestedUrls.some((u) => u.includes("episode=503")), true);
+
+    // 404 后全局集号回退命中时，保留季内集号
+    mode = "404-fallback";
+    const fallbackHit = await client.resolvePodcastEpisode("pod-1", 5, 3);
+    assert.equal(fallbackHit?.episode_id, "ep-503");
+    assert.equal(fallbackHit?.episode, 3);
+
+    // 500 故障继续抛出异常（不吞成 undefined）
+    mode = "500";
+    await assert.rejects(
+      () => client.resolvePodcastEpisode("pod-1", 5, 3),
+      (err: unknown) => (err as { status?: number })?.status === 500,
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  // 验证控制器：省略书名选集遇到 undefined 提示“没有找到”，遇到网络/5xx 提示“暂时不可用”
+  const currentEpisode: Episode = {
+    episode_id: "lingjing-b-976",
+    podcast_id: "podcast-lingjing-b",
+    podcast_title: "灵境行者",
+    title: "第976集",
+    season: 9,
+    episode: 976,
+    audio_url: "https://example.com/b-976.mp3",
+  };
+  let resolveBehavior: "not-found" | "network-error" = "not-found";
+  const api = {
+    async getEpisode() { return currentEpisode; },
+    async resolvePodcastEpisode() {
+      if (resolveBehavior === "network-error") throw new Error("PodSuite 502");
+      return undefined;
+    },
+    async resolveEpisodes() {
+      return [
+        { ...currentEpisode, episode_id: "m-s1", podcast_id: "pod-multi", season: 1, episode: 503 },
+        { ...currentEpisode, episode_id: "m-s5", podcast_id: "pod-multi", season: 5, episode: 503 },
+      ];
+    },
+    async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
+      return { episode_id: episodeId, ...progress };
+    },
+  } as unknown as PodcastApiClient;
+  const speaker: PodcastSpeaker = {
+    async abortXiaoAI() { return true; },
+    async play() { return true; },
+    async setPlaying() { return true; },
+    async stop() { return true; },
+    async getPlaying() { return "playing"; },
+    async getPlaybackContext() { return { audio_id: currentEpisode.episode_id, position: 0 }; },
+    async seek() { return true; },
+  };
+  const controller = new PodcastController(api, speaker);
+  await controller.playEpisode(currentEpisode.episode_id);
+
+  const notFound = await controller.handle("播放第9999集");
+  assert.match(notFound.text || "", /没有找到这个播客/);
+
+  const originalError = console.error;
+  console.error = () => {};
+  try {
+    resolveBehavior = "network-error";
+    const outage = await controller.handle("播放第9999集");
+    assert.match(outage.text || "", /暂时不可用/);
+
+    // handlePending 锁定 podcast_id 后遇到网络故障同样提示“暂时不可用”
+    await controller.handle("播放播客多季播客第503集");
+    const pendingOutage = await controller.handle("第5季");
+    assert.match(pendingOutage.text || "", /暂时不可用/);
+  } finally {
+    console.error = originalError;
+  }
+});
+
+test("无“播客”字样的泛化点播不强传第1季，命中后按 podcast_id 续播当前进度", async () => {
+  const highSeasonFirst: Episode = {
+    episode_id: "lingjing-b-901",
+    podcast_id: "podcast-lingjing-b",
+    podcast_title: "灵境行者",
+    title: "第901集",
+    season: 9,
+    episode: 901,
+    audio_url: "https://example.com/b-901.mp3",
+  };
+  const resumedEpisode: Episode = {
+    episode_id: "lingjing-b-976",
+    podcast_id: "podcast-lingjing-b",
+    podcast_title: "灵境行者",
+    title: "第976集",
+    season: 9,
+    episode: 976,
+    audio_url: "https://example.com/b-976.mp3",
+    duration_ms: 120_000,
+    progress: {
+      episode_id: "lingjing-b-976",
+      position_ms: 30_000,
+      duration_ms: 120_000,
+      status: "paused",
+    },
+  };
+
+  const resolveEpisodeCalls: Array<[string, number | undefined, number | undefined]> = [];
+  const resolvePodcastCalls: Array<[string, number | undefined, number | undefined]> = [];
+  const api = {
+    async resolveEpisode(query: string, season?: number, episode?: number) {
+      resolveEpisodeCalls.push([query, season, episode]);
+      if (query === "灵境行者" && season === undefined) return highSeasonFirst;
+      return [];
+    },
+    async resolvePodcastEpisode(podcastId: string, season?: number, episode?: number) {
+      resolvePodcastCalls.push([podcastId, season, episode]);
+      return resumedEpisode;
+    },
+    async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
+      return { episode_id: episodeId, ...progress };
+    },
+  } as unknown as PodcastApiClient;
+
+  const seeks: number[] = [];
+  const speaker: PodcastSpeaker = {
+    async abortXiaoAI() { return true; },
+    async play() { return true; },
+    async setPlaying() { return true; },
+    async stop() { return true; },
+    async getPlaying() { return "playing"; },
+    async getPlaybackContext() { return { audio_id: resumedEpisode.episode_id, position: 30_000, duration: 120_000 }; },
+    async seek(ms) { seeks.push(ms); return true; },
+  };
+
+  const controller = new PodcastController(api, speaker);
+  const hit = await controller.handle("播放灵境行者");
+  assert.equal(hit.handled, true);
+  assert.deepEqual(resolveEpisodeCalls[0], ["灵境行者", undefined, undefined]);
+  assert.deepEqual(resolvePodcastCalls, [["podcast-lingjing-b", undefined, undefined]]);
+  assert.equal(controller.current?.episode_id, resumedEpisode.episode_id);
+  assert.equal(seeks.at(-1), 30_000);
+
+  // 未命中播客时交给原生小爱
+  const miss = await controller.handle("播放周杰伦的稻香");
+  assert.equal(miss.handled, false);
 });

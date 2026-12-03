@@ -258,8 +258,14 @@ export class PodcastController {
       if (!intent) {
         const genericPlay = input.match(/^(?:播放|播|听|收听)\s*(.+)$/);
         if (genericPlay?.[1]) {
-          const result = await this.api.resolveEpisode(genericPlay[1].trim(), 1).catch(() => []);
-          if (result && !Array.isArray(result)) return this.startEpisode(result);
+          const result = await this.api.resolveEpisode(genericPlay[1].trim()).catch(() => []);
+          if (result && !Array.isArray(result)) {
+            // 命中播客后优先按 podcast_id 解析最近续播集或下一集，避免只从第 1 集硬播或高季号起订查不到。
+            const target = result.podcast_id && typeof this.api.resolvePodcastEpisode === "function"
+              ? (await this.api.resolvePodcastEpisode(result.podcast_id).catch(() => undefined)) ?? result
+              : result;
+            return this.startEpisode(target);
+          }
         }
       }
       if (!intent) return { handled: false };
@@ -313,7 +319,7 @@ export class PodcastController {
         state.pendingSeason = undefined;
         state.pendingEpisode = undefined;
         if (podcastId && typeof this.api.resolvePodcastEpisode === "function") {
-          const resolved = await this.api.resolvePodcastEpisode(podcastId, season, episode).catch(() => undefined);
+          const resolved = await this.api.resolvePodcastEpisode(podcastId, season, episode);
           if (!resolved) return this.fail("没有找到这个播客，请检查播客名称或季集。");
           return this.startEpisode(resolved);
         }
@@ -330,7 +336,7 @@ export class PodcastController {
     state.pendingSeason = undefined;
     state.pendingEpisode = undefined;
     if (podcastId && typeof this.api.resolvePodcastEpisode === "function") {
-      const resolved = await this.api.resolvePodcastEpisode(podcastId, season, episode).catch(() => undefined);
+      const resolved = await this.api.resolvePodcastEpisode(podcastId, season, episode);
       if (!resolved) return this.fail("没有找到这个播客，请检查播客名称或季集。");
       return this.startEpisode(resolved);
     }
@@ -407,7 +413,7 @@ export class PodcastController {
       if (current && (intent.season !== undefined || intent.episode !== undefined)) {
         if (current.podcast_id && typeof this.api.resolvePodcastEpisode === "function") {
           // 未写播客名时锁定当前 podcast_id 解析，且不强行将缺省季数改为 1，避免高季号选集或同名书串书。
-          episode = await this.api.resolvePodcastEpisode(current.podcast_id, intent.season, intent.episode).catch(() => undefined);
+          episode = await this.api.resolvePodcastEpisode(current.podcast_id, intent.season, intent.episode);
         } else {
           // 兼容未实现 resolvePodcastEpisode 的旧单测 Mock。
           const requestedSeason = intent.season ?? (intent.episode !== undefined ? 1 : current.season);
