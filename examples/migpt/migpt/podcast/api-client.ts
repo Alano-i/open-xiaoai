@@ -29,7 +29,9 @@ export class PodcastApiClient {
       });
       const payload = (await response.json()) as { data?: T; message?: string };
       if (!response.ok || payload.data === undefined) {
-        throw new Error(payload.message || `PodSuite 请求失败（${response.status}）`);
+        const error = new Error(payload.message || `PodSuite 请求失败（${response.status}）`) as Error & { status?: number };
+        error.status = response.status;
+        throw error;
       }
       return payload.data;
     } finally {
@@ -92,6 +94,35 @@ export class PodcastApiClient {
 
   getEpisode(episodeId: string) {
     return this.request<Episode>(`/api/integrations/migpt/v1/episodes/${encodeURIComponent(episodeId)}`);
+  }
+
+  /** 获取同一播客源内的上一集或下一集；已到边界时返回 null，绝不跨书匹配。 */
+  getAdjacent(episodeId: string, direction: "next" | "previous"): Promise<Episode | null> {
+    return this.request<Episode | null>(`/api/integrations/migpt/v1/playback/${encodeURIComponent(episodeId)}/${direction}`);
+  }
+
+  /** 在指定 podcast_id 版本内解析单集（同源内解析，避免同名播客串书）。 */
+  async resolvePodcastEpisode(podcastId: string, season?: number, episode?: number): Promise<Episode | undefined> {
+    const query = (targetEpisode?: number) => {
+      const params = new URLSearchParams({ podcast_id: podcastId });
+      if (season) params.set("season", String(season));
+      if (targetEpisode) params.set("episode", String(targetEpisode));
+      return this.request<Episode>(`/api/integrations/migpt/v1/episodes/resolve?${params}`);
+    };
+    try {
+      return await query(episode);
+    } catch (error) {
+      const status = (error as { status?: number })?.status;
+      if (status === 404 && season && episode && episode < 100) {
+        // 与 resolveEpisode 保持一致：兼容 RSS 用全局编号（如第 5 季第 3 集记为 503）的情况。
+        const fallbackEpisode = season === 1 ? episode : season * 100 + episode;
+        if (fallbackEpisode !== episode) {
+          const fallback = await query(fallbackEpisode);
+          return { ...fallback, episode };
+        }
+      }
+      throw error;
+    }
   }
 
   getCurrentProgress() {

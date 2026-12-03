@@ -50,6 +50,7 @@ export interface PodcastControllerOptions {
 interface LocalState {
   current?: Episode;
   pendingQuery?: string;
+  pendingPodcastId?: string;
   pendingSeason?: number;
   pendingEpisode?: number;
   timerUntil?: number;
@@ -213,6 +214,11 @@ export class PodcastController {
     return this.api.getUpcoming(episodeId, limit);
   }
 
+  /** 管理页或调用方按播客 ID 解析单集，转发到 PodSuite 同源解析接口。 */
+  resolvePodcastEpisode(podcastId: string, season?: number, episode?: number) {
+    return this.api.resolvePodcastEpisode(podcastId, season, episode);
+  }
+
   async history(limit = 100) {
     const entries = (await this.api.getHistory()).slice(0, limit);
     return Promise.all(entries.map(async (entry) => {
@@ -292,6 +298,7 @@ export class PodcastController {
       // 交回上层路由给原生小爱处理。
       if (!seasonMatch) {
         state.pendingQuery = undefined;
+        state.pendingPodcastId = undefined;
         state.pendingSeason = undefined;
         state.pendingEpisode = undefined;
         return { handled: false };
@@ -300,9 +307,16 @@ export class PodcastController {
         const season = chineseNumber(seasonMatch[1]);
         const episode = state.pendingEpisode;
         const query = state.pendingQuery;
+        const podcastId = state.pendingPodcastId;
         state.pendingQuery = undefined;
+        state.pendingPodcastId = undefined;
         state.pendingSeason = undefined;
         state.pendingEpisode = undefined;
+        if (podcastId && typeof this.api.resolvePodcastEpisode === "function") {
+          const resolved = await this.api.resolvePodcastEpisode(podcastId, season, episode).catch(() => undefined);
+          if (!resolved) return this.fail("没有找到这个播客，请检查播客名称或季集。");
+          return this.startEpisode(resolved);
+        }
         return this.play({ type: "play", query, season, episode });
       }
       return { handled: true, text: "请告诉我第几集，例如第3季第4集。" };
@@ -310,9 +324,16 @@ export class PodcastController {
     const season = seasonMatch ? chineseNumber(seasonMatch[1]) : state.pendingSeason;
     const episode = episodeMatch ? chineseNumber(episodeMatch[1]) : state.pendingEpisode;
     const query = state.pendingQuery;
+    const podcastId = state.pendingPodcastId;
     state.pendingQuery = undefined;
+    state.pendingPodcastId = undefined;
     state.pendingSeason = undefined;
     state.pendingEpisode = undefined;
+    if (podcastId && typeof this.api.resolvePodcastEpisode === "function") {
+      const resolved = await this.api.resolvePodcastEpisode(podcastId, season, episode).catch(() => undefined);
+      if (!resolved) return this.fail("没有找到这个播客，请检查播客名称或季集。");
+      return this.startEpisode(resolved);
+    }
     return this.play({ type: "play", query, season, episode });
   }
 
@@ -328,14 +349,25 @@ export class PodcastController {
         const result = await this.api.resolveEpisode(intent.query, requestedSeason, intent.episode);
         matches = result && !Array.isArray(result) ? [result] : [];
       }
-      // 未指定季数时，只有同一集号确实对应多个节目才追问季数；唯一结果（例如全局编号 503）直接播放。
-      if (matches.length === 1) episode = matches[0];
-      const resolvedId = episode?.episode_id;
-      if (matches.length > 1 && intent.episode !== undefined && requestedSeason === undefined) {
-        state.pendingQuery = intent.query;
-        state.pendingEpisode = intent.episode;
-        return this.reply(`找到多个第${intent.episode}集，请告诉我第几季。`);
+      // 未指定季数时，只在“同一播客版本内”存在多季同集号才追问季数；
+      // 多本不同播客（如同名多版本）撞了集号时，直接采用排在首位的最佳/最近收听版本。
+      if (matches.length === 1) {
+        episode = matches[0];
+      } else if (matches.length > 1 && intent.episode !== undefined && requestedSeason === undefined) {
+        const primaryPodcastId = matches[0]?.podcast_id;
+        const samePodcastMatches = primaryPodcastId
+          ? matches.filter((item) => item.podcast_id === primaryPodcastId)
+          : matches;
+        if (samePodcastMatches.length === 1) {
+          episode = samePodcastMatches[0];
+        } else {
+          state.pendingQuery = intent.query;
+          state.pendingPodcastId = primaryPodcastId;
+          state.pendingEpisode = intent.episode;
+          return this.reply(`找到多个第${intent.episode}集，请告诉我第几季。`);
+        }
       }
+      const resolvedId = episode?.episode_id;
       if (!intent.season && !intent.episode) {
         const query = intent.query!;
         const reusedCurrent = Boolean(state.current && state.current.podcast_title.includes(query) && state.current.progress?.status !== "completed");
@@ -365,6 +397,7 @@ export class PodcastController {
         if (historicalEpisode) episode = historicalEpisode;
         if (!episode || (!reusedCurrent && !historicalEpisode && episode.episode_id === resolvedId)) {
           state.pendingQuery = intent.query;
+          state.pendingPodcastId = undefined;
           state.pendingEpisode = undefined;
           return this.reply("你想听第几集？");
         }
@@ -372,10 +405,15 @@ export class PodcastController {
     } else {
       const current = await this.ensureCurrent();
       if (current && (intent.season !== undefined || intent.episode !== undefined)) {
-        // 未写播客名时沿用当前节目；指定集号时优先使用用户明确给出的季数。
-        const requestedSeason = intent.season ?? (intent.episode !== undefined ? 1 : current.season);
-        const result = await this.api.resolveEpisode(current.podcast_title, requestedSeason, intent.episode);
-        if (result && !Array.isArray(result)) episode = result;
+        if (current.podcast_id && typeof this.api.resolvePodcastEpisode === "function") {
+          // 未写播客名时锁定当前 podcast_id 解析，且不强行将缺省季数改为 1，避免高季号选集或同名书串书。
+          episode = await this.api.resolvePodcastEpisode(current.podcast_id, intent.season, intent.episode).catch(() => undefined);
+        } else {
+          // 兼容未实现 resolvePodcastEpisode 的旧单测 Mock。
+          const requestedSeason = intent.season ?? (intent.episode !== undefined ? 1 : current.season);
+          const result = await this.api.resolveEpisode(current.podcast_title, requestedSeason, intent.episode);
+          if (result && !Array.isArray(result)) episode = result;
+        }
       } else {
         episode = current;
       }
@@ -397,6 +435,7 @@ export class PodcastController {
       const episode = await this.api.getEpisode(episodeId).catch(() => undefined);
       if (!episode) return this.fail("没有找到这一集，可能已从 PodSuite 移除。");
       state.pendingQuery = undefined;
+      state.pendingPodcastId = undefined;
       state.pendingSeason = undefined;
       state.pendingEpisode = undefined;
       return await this.startEpisode(episode);
@@ -593,12 +632,12 @@ export class PodcastController {
     if (!state.current || state.current.progress?.status === "completed") return this.fail("当前没有可继续播放的播客。");
     const status = await this.speaker.getPlaying(true);
     if (status === "idle") {
-      return this.play({
-        type: "play",
-        query: state.current.podcast_title,
-        season: state.current.season,
-        episode: state.current.episode,
-      });
+      // 音箱空闲时按 episode_id 拉取最新断点直接续播，避免按书名搜索串到同名播客或丢失断点。
+      const latest = await this.api.getEpisode(state.current.episode_id).catch(() => undefined);
+      const target = latest
+        ? { ...latest, progress: latest.progress ?? state.current.progress }
+        : state.current;
+      return this.startEpisode(target, false);
     }
     if (this.restartOnResume || this.playingSpeed !== this.desiredSpeed) {
       // 暂停期间改了倍速或进度（或 MiGPT 重启后音箱里仍是原速音频），
@@ -628,23 +667,38 @@ export class PodcastController {
   private async restart() {
     await this.ensureCurrent();
     if (!state.current) return this.fail("当前没有正在播放的播客。");
-    return this.play({ type: "play", query: state.current.podcast_title, season: state.current.season, episode: state.current.episode, fromStart: true });
+    return this.startEpisode(state.current, true);
+  }
+
+  /**
+   * 统一解析同一播客版本内的相邻单集（供手动切集与自动连播共用）：
+   * 1. 优先按 current.next_episode_id / previous_episode_id 精确拉取；
+   * 2. 若为空（例如连载刚更新 RSS），查询 PodSuite 同源相邻接口；已是边界时返回 null，绝不按书名跨书回退；
+   * 3. 仅当旧单测 Mock 未实现 getAdjacent 且 neighborId 为空时，才兼容回退按书名查询。
+   */
+  private async resolveNeighbor(current: Episode, direction: 1 | -1): Promise<Episode | undefined> {
+    const neighborId = direction > 0 ? current.next_episode_id : current.previous_episode_id;
+    let neighbor: Episode | undefined;
+    if (neighborId) {
+      neighbor = await this.api.getEpisode(neighborId).catch(() => undefined);
+    }
+    if (!neighbor && typeof this.api.getAdjacent === "function") {
+      neighbor = (await this.api.getAdjacent(current.episode_id, direction > 0 ? "next" : "previous").catch(() => null)) ?? undefined;
+    } else if (!neighbor && !neighborId) {
+      const searched = await this.api
+        .resolveEpisode(current.podcast_title, current.season, current.episode + direction)
+        .catch(() => []);
+      neighbor = !Array.isArray(searched) ? searched : undefined;
+    }
+    if (!neighbor || neighbor.episode_id === current.episode_id) return undefined;
+    return neighbor;
   }
 
   private async adjacent(direction: 1 | -1) {
     await this.ensureCurrent();
     if (!state.current) return this.fail("当前没有正在播放的播客。");
-    const current = state.current;
-    // 优先使用搜索接口按季集获取目标节目，避免 getEpisode(id) 在远程服务上
-    // 约 5 秒的详情查询延迟；若节目编号不连续，再回退到 next/previous id。
-    const targetEpisode = current.episode + direction;
-    const searched = await this.api.resolveEpisode(current.podcast_title, current.season, targetEpisode).catch(() => []);
-    let episode = !Array.isArray(searched) ? searched : undefined;
-    if (!episode) {
-      const nextId = direction > 0 ? current.next_episode_id : current.previous_episode_id;
-      if (!nextId) return this.fail(direction > 0 ? "已经是最后一集了。" : "已经是第一集了。");
-      episode = await this.api.getEpisode(nextId);
-    }
+    const episode = await this.resolveNeighbor(state.current, direction);
+    if (!episode) return this.fail(direction > 0 ? "已经是最后一集了。" : "已经是第一集了。");
     return this.startEpisode(episode, false, false);
   }
 
@@ -770,16 +824,8 @@ export class PodcastController {
 
   /** 自然播放结束后的静默自动续播，不播报“下一集”提示音，避免集与集之间断音。 */
   private async advanceAfterCompletion(current: Episode) {
-    const targetEpisode = current.episode + 1;
-    const searched = await this.api
-      .resolveEpisode(current.podcast_title, current.season, targetEpisode)
-      .catch(() => []);
-    let next = !Array.isArray(searched) ? searched : undefined;
-    if (!next && current.next_episode_id) {
-      next = await this.api.getEpisode(current.next_episode_id).catch(() => undefined);
-    }
-    // 查到的“下一集”就是当前这集时（模糊匹配或数据异常），按没有下一集处理，避免无限重播同一集。
-    if (!next || next.episode_id === current.episode_id) return false;
+    const next = await this.resolveNeighbor(current, 1);
+    if (!next) return false;
     console.log("▶️ 当前节目已播完，自动播放下一集", {
       podcast: current.podcast_title,
       from: `${current.season}-${current.episode}`,

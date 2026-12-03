@@ -133,6 +133,19 @@ export class ControlServer {
       const query = (url.searchParams.get("q") || "").slice(0, 100);
       return this.forwardPodsuite(response, () => this.controller.suggestPodcasts(query));
     }
+    if (url.pathname === "/api/migpt/v1/episodes/resolve" && request.method === "GET") {
+      const podcastId = (url.searchParams.get("podcast_id") || "").trim();
+      if (!podcastId) return this.json(response, 400, { error: "缺少必填参数 podcast_id" });
+      const parsePositiveInt = (raw: string | null): number | undefined | null => {
+        if (raw === null || raw.trim() === "") return undefined;
+        const num = Number(raw);
+        return Number.isInteger(num) && num > 0 ? num : null;
+      };
+      const season = parsePositiveInt(url.searchParams.get("season"));
+      const episode = parsePositiveInt(url.searchParams.get("episode"));
+      if (season === null || episode === null) return this.json(response, 400, { error: "season 和 episode 必须是正整数" });
+      return this.forwardPodsuite(response, () => this.controller.resolvePodcastEpisode(podcastId, season, episode));
+    }
     const upcoming = url.pathname.match(/^\/api\/migpt\/v1\/episodes\/([^/]+)\/upcoming$/);
     if (upcoming && request.method === "GET") {
       const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 50));
@@ -212,12 +225,16 @@ export class ControlServer {
 
   get recentRequestHosts() { return [...this.requestHosts]; }
 
-  /** 转发 PodSuite 查询；PodSuite 未配置或不可用时返回 502 和具体原因，而不是笼统的“请求格式无效”。 */
+  /** 转发 PodSuite 查询；404 透传清晰提示，PodSuite 未配置或不可用时返回 502 和具体原因。 */
   private async forwardPodsuite(response: ServerResponse, load: () => Promise<unknown>) {
     try {
-      return this.json(response, 200, await load());
+      const data = await load();
+      if (data === undefined) return this.json(response, 404, { error: "未找到对应的播客单集" });
+      return this.json(response, 200, data);
     } catch (error) {
+      const status = (error as { status?: number })?.status;
       const message = error instanceof Error ? error.message : String(error);
+      if (status === 404) return this.json(response, 404, { error: message || "未找到对应的播客单集" });
       return this.json(response, 502, { error: `读取 PodSuite 失败：${message}` });
     }
   }
