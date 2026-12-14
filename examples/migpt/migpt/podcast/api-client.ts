@@ -92,6 +92,11 @@ export class PodcastApiClient {
     return this.request<Array<Record<string, unknown>>>(`/api/integrations/migpt/v1/episodes/${encodeURIComponent(episodeId)}/upcoming?limit=${limit}`);
   }
 
+  /** 管理页“已播清单”：跨播客的真实已播记录（按最近收听倒序，排除当前单集）。 */
+  getPlayed(episodeId: string, limit = 50) {
+    return this.request<Array<Record<string, unknown>>>(`/api/integrations/migpt/v1/episodes/${encodeURIComponent(episodeId)}/played?limit=${limit}`);
+  }
+
   getEpisode(episodeId: string) {
     return this.request<Episode>(`/api/integrations/migpt/v1/episodes/${encodeURIComponent(episodeId)}`);
   }

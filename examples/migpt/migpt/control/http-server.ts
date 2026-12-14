@@ -148,8 +148,13 @@ export class ControlServer {
     }
     const upcoming = url.pathname.match(/^\/api\/migpt\/v1\/episodes\/([^/]+)\/upcoming$/);
     if (upcoming && request.method === "GET") {
-      const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit")) || 50));
+      const limit = Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || 50));
       return this.forwardPodsuite(response, () => this.controller.upcomingEpisodes(decodeURIComponent(upcoming[1] || ""), limit));
+    }
+    const played = url.pathname.match(/^\/api\/migpt\/v1\/episodes\/([^/]+)\/played$/);
+    if (played && request.method === "GET") {
+      const limit = Math.min(100, Math.max(1, Math.trunc(Number(url.searchParams.get("limit"))) || 50));
+      return this.forwardPodsuite(response, () => this.controller.playedEpisodes(decodeURIComponent(played[1] || ""), limit));
     }
     if (url.pathname === "/api/migpt/v1/conversations" && request.method === "GET") return this.json(response, 200, this.conversations.list());
     if (url.pathname === "/api/migpt/v1/playback/history" && request.method === "GET") {
@@ -158,8 +163,8 @@ export class ControlServer {
     if (url.pathname.startsWith("/api/migpt/v1/player/")) {
       const command = url.pathname.split("/").pop();
       if (request.method === "POST" && command === "play") {
-        const body = await this.body<{ episode_id?: string; query?: string; season?: number; episode?: number }>(request);
-        if (body.episode_id) return this.json(response, 200, await this.controller.playEpisode(String(body.episode_id)));
+        const body = await this.body<{ episode_id?: string; from_start?: boolean; query?: string; season?: number; episode?: number }>(request);
+        if (body.episode_id) return this.json(response, 200, await this.controller.playEpisode(String(body.episode_id), Boolean(body.from_start)));
         if (body.query) {
           const selection = `${body.query}${body.season ? `第${body.season}季` : ""}${body.episode ? `第${body.episode}集` : ""}`;
           return this.json(response, 200, await this.controller.handle(`播放播客${selection}`));

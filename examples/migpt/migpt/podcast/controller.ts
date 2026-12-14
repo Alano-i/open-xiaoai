@@ -214,6 +214,10 @@ export class PodcastController {
     return this.api.getUpcoming(episodeId, limit);
   }
 
+  playedEpisodes(episodeId: string, limit?: number) {
+    return this.api.getPlayed(episodeId, limit);
+  }
+
   /** 管理页或调用方按播客 ID 解析单集，转发到 PodSuite 同源解析接口。 */
   resolvePodcastEpisode(podcastId: string, season?: number, episode?: number) {
     return this.api.resolvePodcastEpisode(podcastId, season, episode);
@@ -433,10 +437,11 @@ export class PodcastController {
   }
 
   /**
-   * 管理页“待播清单”按单集 ID 精确点播。按名称点播会把“斗罗大陆”同时匹配到
+   * 管理页“待播/已播清单”按单集 ID 精确点播。按名称点播会把“斗罗大陆”同时匹配到
    * 斗罗大陆 2/3/4，因此网页已知具体节目时不能再走名称解析。
+   * 传入 fromStart=true 时强制从头开始播放（用于点击已播列表重听）。
    */
-  async playEpisode(episodeId: string): Promise<PodcastHandleResult> {
+  async playEpisode(episodeId: string, fromStart = false): Promise<PodcastHandleResult> {
     try {
       const episode = await this.api.getEpisode(episodeId).catch(() => undefined);
       if (!episode) return this.fail("没有找到这一集，可能已从 PodSuite 移除。");
@@ -444,7 +449,7 @@ export class PodcastController {
       state.pendingPodcastId = undefined;
       state.pendingSeason = undefined;
       state.pendingEpisode = undefined;
-      return await this.startEpisode(episode);
+      return await this.startEpisode(episode, fromStart);
     } catch (error) {
       console.error("❌ 按节目 ID 播放失败", error);
       return this.fail("播放失败，请稍后重试。");
