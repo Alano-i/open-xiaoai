@@ -2296,3 +2296,555 @@ test("音箱同步到网页新集或已完播集后，调用 pause/stop 绝不�
   await controller.handle("停止播客");
   assert.equal(saved.length, savedBefore, "已完播集绝不可被 pause/stop 覆写");
 });
+
+test("startEpisode 播报提示音期间收到非播放态状态轮询时，不被 PodSuite 最新旧集覆写且正常起播目标历史集", async (t) => {
+  const epOld = makeEpisode({
+    episode_id: "race-zhong-an-6",
+    podcast_id: "pod-zhongan",
+    podcast_title: "重案六组",
+    title: "006 开始收网",
+    season: 1,
+    episode: 6,
+    duration_ms: 775_000,
+    progress: {
+      episode_id: "race-zhong-an-6",
+      position_ms: 33_000,
+      duration_ms: 775_000,
+      status: "paused",
+      updated_at: "2026-12-15T15:00:00.000000+00:00",
+    },
+  });
+  const epHistory = makeEpisode({
+    episode_id: "race-lingjing-1111",
+    podcast_id: "pod-lingjing",
+    podcast_title: "灵境行者",
+    title: "1111 开门（1）",
+    season: 11,
+    episode: 1111,
+    duration_ms: 540_000,
+    progress: {
+      episode_id: "race-lingjing-1111",
+      position_ms: 65_000,
+      duration_ms: 540_000,
+      status: "paused",
+      updated_at: "2026-12-14T08:00:00.000000+00:00",
+    },
+  });
+
+  let remoteProgress: Progress | null = epOld.progress ?? null;
+  let getCurrentCalls = 0;
+  let holdNextSpeak = false;
+  let releaseSpeak: (() => void) | undefined;
+  const spoken: string[] = [];
+  const playedAudioIds: string[] = [];
+  const saved: Progress[] = [];
+  const seeks: number[] = [];
+  let status: "playing" | "paused" | "idle" = "idle";
+  let saveSeq = 0;
+
+  const api = {
+    async getCurrentProgress() {
+      getCurrentCalls += 1;
+      return remoteProgress;
+    },
+    async getEpisode(id: string) {
+      if (id === epOld.episode_id) return { ...epOld };
+      if (id === epHistory.episode_id) return { ...epHistory };
+      throw new Error(`unexpected ${id}`);
+    },
+    async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
+      saveSeq += 1;
+      const result: Progress = {
+        episode_id: episodeId,
+        ...progress,
+        updated_at: `2026-12-15T15:05:${String(saveSeq).padStart(2, "0")}.000000+00:00`,
+      };
+      saved.push(result);
+      remoteProgress = result;
+      return result;
+    },
+  } as unknown as PodcastApiClient;
+
+  const speaker: PodcastSpeaker = {
+    async abortXiaoAI() { return true; },
+    async play(options) {
+      if (options.text) {
+        spoken.push(options.text);
+        if (holdNextSpeak) {
+          holdNextSpeak = false;
+          await new Promise<void>((resolve) => {
+            releaseSpeak = resolve;
+          });
+        }
+        return true;
+      }
+      if (options.url) {
+        playedAudioIds.push(String(options.audioId || ""));
+        status = "playing";
+      }
+      return true;
+    },
+    async setPlaying(playing = true) { status = playing ? "playing" : "paused"; return true; },
+    async stop() { status = "idle"; return true; },
+    async getPlaying() { return status; },
+    async getPlaybackContext() {
+      const currentAudio = playedAudioIds.at(-1) ?? epOld.episode_id;
+      return { audio_id: currentAudio, position: 33_000, duration: 540_000 };
+    },
+    async seek(ms) { seeks.push(ms); return true; },
+  };
+
+  t.mock.timers.enable({ apis: ["Date"], now: 5_000_000 });
+  const controller = new PodcastController(api, speaker);
+
+  // 1. 先在小爱播放并暂停《重案六组》第 6 集
+  await controller.playEpisode(epOld.episode_id, true);
+  await controller.handle("暂停播客");
+  assert.equal(status, "paused");
+  assert.equal(controller.current?.episode_id, epOld.episode_id);
+
+  // 2. 超过 5 秒冷却后，点播历史更早的《灵境行者》第 11 季第 1111 集，并阻塞在 TTS 播报中
+  t.mock.timers.setTime(5_000_000 + 10_000);
+  holdNextSpeak = true;
+  const playPromise = controller.playEpisode(epHistory.episode_id, false);
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.ok(releaseSpeak, "应已进入 TTS 播报提示音阶段");
+  assert.match(spoken.at(-1) || "", /继续播放《灵境行者》第11季第1111集/);
+  // 旧集《重案六组》已被异步保存为 PodSuite 最新时间戳记录
+  assert.equal(remoteProgress?.episode_id, epOld.episode_id);
+
+  // 3. TTS 播报期间音箱仍为 paused，网页端 5 秒轮询调用 currentForStatus("paused")
+  const getCurrentBefore = getCurrentCalls;
+  const polled = await controller.currentForStatus("paused");
+  assert.equal(getCurrentCalls, getCurrentBefore, "起播 TTS 期间不得发起远端同步覆盖本地新选节目");
+  assert.equal(polled?.episode_id, epHistory.episode_id);
+  assert.equal(controller.current?.episode_id, epHistory.episode_id);
+
+  // 4. 释放 TTS 后必须顺利执行 playFrom 起播目标集并上报 playing
+  releaseSpeak?.();
+  const result = await playPromise;
+  await flushMicrotasks();
+
+  assert.equal(result.handled, true);
+  assert.notEqual(result.failed, true);
+  assert.equal(playedAudioIds.at(-1), epHistory.episode_id, "TTS 播完后必须真正起播《灵境行者》第1111集");
+  assert.equal(seeks.at(-1), 65_000);
+  assert.equal(controller.current?.episode_id, epHistory.episode_id);
+  assert.equal(
+    saved.some((item) => item.episode_id === epHistory.episode_id && item.status === "playing"),
+    true,
+    "新集起播后必须向 PodSuite 上报 playing",
+  );
+});
+
+test("倍速流创建、下发播放与 playing 上报在途期间均不被轮询覆写；主动暂停后立即可恢复跨端同步", async (t) => {
+  const epOld = makeEpisode({
+    episode_id: "stage-old",
+    podcast_id: "pod-old",
+    podcast_title: "旧书",
+    title: "第1集",
+    season: 1,
+    episode: 1,
+    duration_ms: 300_000,
+    progress: {
+      episode_id: "stage-old",
+      position_ms: 20_000,
+      duration_ms: 300_000,
+      status: "paused",
+      updated_at: "2026-12-15T16:00:00.000000+00:00",
+    },
+  });
+  const epTarget = makeEpisode({
+    episode_id: "stage-target",
+    podcast_id: "pod-target",
+    podcast_title: "目标书",
+    title: "第2集",
+    season: 1,
+    episode: 2,
+    duration_ms: 360_000,
+    progress: {
+      episode_id: "stage-target",
+      position_ms: 45_000,
+      duration_ms: 360_000,
+      status: "paused",
+      updated_at: "2026-12-14T10:00:00.000000+00:00",
+    },
+  });
+  const epWebLatest = makeEpisode({
+    episode_id: "stage-web-latest",
+    podcast_id: "pod-web",
+    podcast_title: "网页新书",
+    title: "第9集",
+    season: 1,
+    episode: 9,
+    duration_ms: 400_000,
+  });
+
+  let remoteProgress: Progress | null = epOld.progress ?? null;
+  let holdStreamCreate = false;
+  let releaseStreamCreate: (() => void) | undefined;
+  let holdAudioPlay = false;
+  let releaseAudioPlay: (() => void) | undefined;
+  let holdTargetPlayingSave = false;
+  let releaseTargetPlayingSave: (() => void) | undefined;
+  const playedAudioIds: string[] = [];
+  let status: "playing" | "paused" | "idle" = "idle";
+  let seq = 0;
+
+  const api = {
+    async getCurrentProgress() { return remoteProgress; },
+    async getEpisode(id: string) {
+      if (id === epOld.episode_id) return { ...epOld };
+      if (id === epTarget.episode_id) return { ...epTarget };
+      if (id === epWebLatest.episode_id) return { ...epWebLatest };
+      throw new Error(`unexpected ${id}`);
+    },
+    async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
+      if (holdTargetPlayingSave && episodeId === epTarget.episode_id && progress.status === "playing") {
+        holdTargetPlayingSave = false;
+        await new Promise<void>((resolve) => {
+          releaseTargetPlayingSave = resolve;
+        });
+      }
+      seq += 1;
+      const result: Progress = {
+        episode_id: episodeId,
+        ...progress,
+        updated_at: `2026-12-15T16:10:${String(seq).padStart(2, "0")}.000000+00:00`,
+      };
+      remoteProgress = result;
+      return result;
+    },
+  } as unknown as PodcastApiClient;
+
+  let streamSeq = 0;
+  const streams = {
+    async create() {
+      streamSeq += 1;
+      const id = `speed-stage-${streamSeq}`;
+      if (holdStreamCreate) {
+        holdStreamCreate = false;
+        await new Promise<void>((resolve) => {
+          releaseStreamCreate = resolve;
+        });
+      }
+      return { audioId: id, url: `http://migpt/stream/${id}.mp3` };
+    },
+    sourceDuration() { return undefined; },
+  } as unknown as SpeedStreamManager;
+
+  const speaker: PodcastSpeaker = {
+    async abortXiaoAI() { return true; },
+    async play(options) {
+      if (options.url) {
+        if (holdAudioPlay) {
+          holdAudioPlay = false;
+          await new Promise<void>((resolve) => {
+            releaseAudioPlay = resolve;
+          });
+        }
+        playedAudioIds.push(String(options.audioId || ""));
+        status = "playing";
+      }
+      return true;
+    },
+    async setPlaying(playing = true) { status = playing ? "playing" : "paused"; return true; },
+    async stop() { status = "idle"; return true; },
+    async getPlaying() { return status; },
+    async getPlaybackContext() { return { audio_id: epOld.episode_id, position: 20_000, duration: 300_000 }; },
+    async seek() { return true; },
+  };
+
+  t.mock.timers.enable({ apis: ["Date"], now: 6_000_000 });
+  const controller = new PodcastController(api, speaker, undefined, { streams });
+
+  await controller.setSpeed(1.3);
+  await controller.playEpisode(epOld.episode_id, true);
+  await controller.handle("暂停播客");
+  assert.equal(status, "paused");
+
+  // 超过 5 秒冷却，依次阻塞 streams.create、speaker.play 和 reportStartedPlayback
+  t.mock.timers.setTime(6_000_000 + 10_000);
+  holdStreamCreate = true;
+  holdAudioPlay = true;
+  holdTargetPlayingSave = true;
+
+  const playPromise = controller.playEpisode(epTarget.episode_id, false);
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.ok(releaseStreamCreate, "应停留在倍速流创建阶段");
+
+  // 窗口 1：streams.create 期间轮询不得覆写
+  assert.equal((await controller.currentForStatus("paused"))?.episode_id, epTarget.episode_id);
+  releaseStreamCreate?.();
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.ok(releaseAudioPlay, "应停留在下发 speaker.play 阶段");
+
+  // 窗口 2：speaker.play 下发期间轮询不得覆写
+  assert.equal((await controller.currentForStatus("paused"))?.episode_id, epTarget.episode_id);
+  releaseAudioPlay?.();
+  await playPromise;
+  await flushMicrotasks();
+  assert.ok(releaseTargetPlayingSave, "playFrom 已返回但新集 playing 上报仍在途");
+
+  // 窗口 3：playing 上报尚未落盘、音箱若暂报 paused 时轮询仍不得把旧集拉回覆写
+  assert.equal((await controller.currentForStatus("paused"))?.episode_id, epTarget.episode_id);
+  assert.equal(playedAudioIds.length >= 2, true);
+
+  // 若用户在 playing 上报在途时主动暂停（推进 stateVersion），pendingStartReportVersion 立即失效，
+  // 随后网页端切到新书后轮询可立刻正常同步。
+  await controller.handle("暂停播客");
+  remoteProgress = {
+    episode_id: epWebLatest.episode_id,
+    position_ms: 88_000,
+    duration_ms: 400_000,
+    status: "playing",
+    updated_at: "2026-12-15T16:20:00.000000+00:00",
+  };
+  t.mock.timers.setTime(6_000_000 + 20_000);
+  const syncedAfterPause = await controller.currentForStatus("paused");
+  assert.equal(syncedAfterPause?.episode_id, epWebLatest.episode_id, "主动暂停后不应被旧在途上报阻塞跨端同步");
+
+  // 释放旧的在途上报，确认不会污染已同步的网页新书
+  releaseTargetPlayingSave?.();
+  await flushMicrotasks();
+  assert.equal(controller.current?.episode_id, epWebLatest.episode_id);
+});
+
+test("起播 TTS 期间并发点播新集 C 时：旧集 B 被版本守卫中止且不提前解除对 C 的轮询保护", async (t) => {
+  const epA = makeEpisode({
+    episode_id: "reenter-a",
+    title: "第1集",
+    episode: 1,
+    progress: {
+      episode_id: "reenter-a",
+      position_ms: 10_000,
+      duration_ms: 300_000,
+      status: "paused",
+      updated_at: "2026-12-15T17:00:00.000000+00:00",
+    },
+  });
+  const epB = makeEpisode({
+    episode_id: "reenter-b",
+    title: "第2集",
+    episode: 2,
+    progress: {
+      episode_id: "reenter-b",
+      position_ms: 0,
+      duration_ms: 300_000,
+      status: "paused",
+      updated_at: "2026-12-14T10:00:00.000000+00:00",
+    },
+  });
+  const epC = makeEpisode({
+    episode_id: "reenter-c",
+    title: "第3集",
+    episode: 3,
+    progress: {
+      episode_id: "reenter-c",
+      position_ms: 0,
+      duration_ms: 300_000,
+      status: "paused",
+      updated_at: "2026-12-14T11:00:00.000000+00:00",
+    },
+  });
+
+  let remoteProgress: Progress | null = epA.progress ?? null;
+  const speakReleases: Array<() => void> = [];
+  let holdSpeaks = false;
+  const playedAudioIds: string[] = [];
+  let status: "playing" | "paused" | "idle" = "idle";
+  let seq = 0;
+
+  const api = {
+    async getCurrentProgress() { return remoteProgress; },
+    async getEpisode(id: string) {
+      if (id === epA.episode_id) return { ...epA };
+      if (id === epB.episode_id) return { ...epB };
+      if (id === epC.episode_id) return { ...epC };
+      throw new Error(`unexpected ${id}`);
+    },
+    async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
+      seq += 1;
+      const result: Progress = {
+        episode_id: episodeId,
+        ...progress,
+        updated_at: `2026-12-15T17:05:${String(seq).padStart(2, "0")}.000000+00:00`,
+      };
+      remoteProgress = result;
+      return result;
+    },
+  } as unknown as PodcastApiClient;
+
+  const speaker: PodcastSpeaker = {
+    async abortXiaoAI() { return true; },
+    async play(options) {
+      if (options.text) {
+        if (holdSpeaks) {
+          await new Promise<void>((resolve) => {
+            speakReleases.push(resolve);
+          });
+        }
+        return true;
+      }
+      if (options.url) {
+        playedAudioIds.push(String(options.audioId || ""));
+        status = "playing";
+      }
+      return true;
+    },
+    async setPlaying(playing = true) { status = playing ? "playing" : "paused"; return true; },
+    async stop() { status = "idle"; return true; },
+    async getPlaying() { return status; },
+    async getPlaybackContext() { return { audio_id: epA.episode_id, position: 10_000, duration: 300_000 }; },
+    async seek() { return true; },
+  };
+
+  t.mock.timers.enable({ apis: ["Date"], now: 7_000_000 });
+  const controller = new PodcastController(api, speaker);
+
+  await controller.playEpisode(epA.episode_id, true);
+  await controller.handle("暂停播客");
+  t.mock.timers.setTime(7_000_000 + 10_000);
+
+  // 开启 TTS 阻塞：先点 B，再在 B 播报期间紧接着点 C
+  holdSpeaks = true;
+  const playB = controller.playEpisode(epB.episode_id, true);
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(speakReleases.length, 1, "B 应正在播报提示音");
+
+  const playC = controller.playEpisode(epC.episode_id, true);
+  await flushMicrotasks();
+  await flushMicrotasks();
+
+  // 释放 B 的 TTS：B 因 stateVersion 过期中止并退出 finally，此时 C 进入 TTS 且仍必须受保护
+  speakReleases[0]?.();
+  await playB;
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.equal(speakReleases.length, 2, "C 应正在播报提示音");
+
+  // 此时轮询到达，PodSuite 仍是最新时间戳的旧集 A：绝不能覆写 C
+  const polledDuringC = await controller.currentForStatus("paused");
+  assert.equal(polledDuringC?.episode_id, epC.episode_id);
+
+  // 释放 C 的 TTS：只起播了 C，从未起播 B
+  speakReleases[1]?.();
+  await playC;
+  await flushMicrotasks();
+
+  assert.equal(playedAudioIds.includes(epB.episode_id), false, "已被覆盖的旧集 B 不应起播");
+  assert.equal(playedAudioIds.at(-1), epC.episode_id, "最终必须成功起播新集 C");
+  assert.equal(controller.current?.episode_id, epC.episode_id);
+});
+
+test("resume 直接恢复播放（setPlaying(true)）期间收到状态轮询时，不被远端覆写且正常完成 playing 上报", async (t) => {
+  const epCurrent = makeEpisode({
+    episode_id: "resume-guard-current",
+    title: "第1集",
+    episode: 1,
+    duration_ms: 300_000,
+    progress: {
+      episode_id: "resume-guard-current",
+      position_ms: 50_000,
+      duration_ms: 300_000,
+      status: "paused",
+      updated_at: "2026-12-15T18:00:00.000000+00:00",
+    },
+  });
+  const epRemote = makeEpisode({
+    episode_id: "resume-guard-remote",
+    podcast_id: "pod-other",
+    podcast_title: "另一本书",
+    title: "第8集",
+    season: 1,
+    episode: 8,
+    duration_ms: 300_000,
+  });
+
+  let remoteProgress: Progress | null = epCurrent.progress ?? null;
+  let holdSetPlayingTrue = false;
+  let releaseSetPlayingTrue: (() => void) | undefined;
+  const saved: Progress[] = [];
+  let status: "playing" | "paused" | "idle" = "idle";
+
+  const api = {
+    async getCurrentProgress() { return remoteProgress; },
+    async getEpisode(id: string) {
+      if (id === epCurrent.episode_id) return { ...epCurrent };
+      if (id === epRemote.episode_id) return { ...epRemote };
+      throw new Error(`unexpected ${id}`);
+    },
+    async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
+      const result: Progress = {
+        episode_id: episodeId,
+        ...progress,
+        updated_at: "2026-12-15T18:00:05.000000+00:00",
+      };
+      saved.push(result);
+      return result;
+    },
+  } as unknown as PodcastApiClient;
+
+  const speaker: PodcastSpeaker = {
+    async abortXiaoAI() { return true; },
+    async play(options) {
+      if (options.url) status = "playing";
+      return true;
+    },
+    async setPlaying(playing = true) {
+      if (playing && holdSetPlayingTrue) {
+        holdSetPlayingTrue = false;
+        await new Promise<void>((resolve) => {
+          releaseSetPlayingTrue = resolve;
+        });
+      }
+      status = playing ? "playing" : "paused";
+      return true;
+    },
+    async stop() { status = "idle"; return true; },
+    async getPlaying() { return status; },
+    async getPlaybackContext() { return { audio_id: epCurrent.episode_id, position: 50_000, duration: 300_000 }; },
+    async seek() { return true; },
+  };
+
+  t.mock.timers.enable({ apis: ["Date"], now: 8_000_000 });
+  const controller = new PodcastController(api, speaker);
+
+  await controller.playEpisode(epCurrent.episode_id, true);
+  await controller.handle("暂停播客");
+  await flushMicrotasks();
+
+  // 先确保 resume 入口同步时不换书，待进入 speaker.setPlaying(true) 后远端出现新记录并遇到状态轮询
+  t.mock.timers.setTime(8_000_000 + 10_000);
+  holdSetPlayingTrue = true;
+  const resumePromise = controller.handle("继续播放");
+  await flushMicrotasks();
+  await flushMicrotasks();
+  assert.ok(releaseSetPlayingTrue, "应停留在 speaker.setPlaying(true) 阶段");
+
+  remoteProgress = {
+    episode_id: epRemote.episode_id,
+    position_ms: 99_000,
+    duration_ms: 300_000,
+    status: "paused",
+    updated_at: "2026-12-15T18:10:00.000000+00:00",
+  };
+  t.mock.timers.setTime(8_000_000 + 20_000);
+  const polledDuringResume = await controller.currentForStatus("paused");
+  assert.equal(polledDuringResume?.episode_id, epCurrent.episode_id, "直接恢复播放期间不得被轮询覆写");
+
+  const savedBeforeRelease = saved.length;
+  releaseSetPlayingTrue?.();
+  await resumePromise;
+
+  assert.equal(controller.current?.episode_id, epCurrent.episode_id);
+  assert.equal(
+    saved.slice(savedBeforeRelease).some((item) => item.episode_id === epCurrent.episode_id && item.status === "playing"),
+    true,
+    "恢复播放完成后必须正常上报 playing",
+  );
+});

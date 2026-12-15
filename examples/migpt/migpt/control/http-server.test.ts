@@ -220,3 +220,52 @@ test("GET /api/migpt/v1/status 仅查询一次音箱播放态并透传给 curren
     await new Promise<void>((resolve) => rawServer.close(() => resolve()));
   }
 });
+
+test("GET /api/migpt/v1/podcasts/suggest 透传 browse 与 limit 并在合法区间内夹紧", async () => {
+  const calls: Array<[string, { browse?: boolean; limit?: number } | undefined]> = [];
+  const controller = {
+    async suggestPodcasts(query: string, options?: { browse?: boolean; limit?: number }) {
+      calls.push([query, options]);
+      return [{ id: "pod-1", title: "灵境行者", cover_url: "https://example.com/a.jpg" }];
+    },
+  } as unknown as PodcastController;
+
+  const config: MigptRuntimeConfig = {
+    host: "127.0.0.1",
+    port: 0,
+    apiToken: "",
+    podsuiteUrl: "http://podsuite.local",
+    podsuiteToken: "",
+    openai: { baseURL: "", apiKey: "", model: "" },
+    prompt: { system: "" },
+    devices: [],
+  };
+  const control = new ControlServer(
+    config,
+    {} as JsonStore<MigptRuntimeConfig>,
+    controller,
+    {} as PodcastSpeaker,
+    { list: () => [] } as unknown as ConversationStore,
+    ".",
+  );
+  const rawServer = (control as unknown as { server: Server }).server;
+  await new Promise<void>((resolve) => rawServer.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = rawServer.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const browseRes = await fetch(`${baseUrl}/api/migpt/v1/podcasts/suggest?q=&browse=true&limit=60`);
+    assert.equal(browseRes.status, 200);
+    const clampedRes = await fetch(`${baseUrl}/api/migpt/v1/podcasts/suggest?q=ljxz&limit=999`);
+    assert.equal(clampedRes.status, 200);
+    const plainRes = await fetch(`${baseUrl}/api/migpt/v1/podcasts/suggest?q=jianlai`);
+    assert.equal(plainRes.status, 200);
+    assert.deepEqual(calls, [
+      ["", { browse: true, limit: 60 }],
+      ["ljxz", { limit: 100 }],
+      ["jianlai", undefined],
+    ]);
+  } finally {
+    await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+  }
+});

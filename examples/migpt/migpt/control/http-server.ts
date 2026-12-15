@@ -131,7 +131,15 @@ export class ControlServer {
     }
     if (url.pathname === "/api/migpt/v1/podcasts/suggest" && request.method === "GET") {
       const query = (url.searchParams.get("q") || "").slice(0, 100);
-      return this.forwardPodsuite(response, () => this.controller.suggestPodcasts(query));
+      const rawBrowse = url.searchParams.get("browse");
+      const browse = rawBrowse === "true" || rawBrowse === "1";
+      const rawLimit = url.searchParams.get("limit");
+      const parsedLimit = rawLimit ? Math.trunc(Number(rawLimit)) : undefined;
+      const limit = parsedLimit && Number.isFinite(parsedLimit)
+        ? Math.min(100, Math.max(1, parsedLimit))
+        : undefined;
+      const options = browse || limit ? { ...(browse ? { browse: true } : {}), ...(limit ? { limit } : {}) } : undefined;
+      return this.forwardPodsuite(response, () => this.controller.suggestPodcasts(query, options));
     }
     if (url.pathname === "/api/migpt/v1/episodes/resolve" && request.method === "GET") {
       const podcastId = url.searchParams.get("podcast_id") || "";

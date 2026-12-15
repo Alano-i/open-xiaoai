@@ -82,9 +82,12 @@ export class PodcastApiClient {
     return result;
   }
 
-  /** 管理页“点播节目”联想：名称、拼音首字母、全拼、作者/主播。 */
-  suggestPodcasts(query: string) {
-    return this.request<Array<Record<string, unknown>>>(`/api/integrations/migpt/v1/podcasts/suggest?q=${encodeURIComponent(query)}`);
+  /** 管理页“点播节目”书架浏览与联想：名称、拼音首字母、全拼、作者/主播。 */
+  suggestPodcasts(query: string, options?: { browse?: boolean; limit?: number }) {
+    const params = new URLSearchParams({ q: query });
+    if (options?.browse) params.set("browse", "true");
+    if (options?.limit) params.set("limit", String(options.limit));
+    return this.request<Array<Record<string, unknown>>>(`/api/integrations/migpt/v1/podcasts/suggest?${params}`);
   }
 
   /** 管理页“待播清单”：当前节目之后的若干集。 */

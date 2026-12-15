@@ -192,6 +192,10 @@ export class PodcastController {
   private seekingInitialPosition = false;
   /** 同集远端小步同步期间记住的初始音箱断点锚点，防止多次 < 2 秒微调累积漂移却不置位 restartOnResume。 */
   private syncedAnchorPosMs?: number;
+  /** 正在执行起播/恢复流程（TTS 提示音、创建倍速流、下发播放或恢复播放）的并发计数，期间禁止远端同步覆写本地新选节目。 */
+  private startingPlaybackCount = 0;
+  /** 起播成功后尚未落盘的新集 playing 上报版本号：与当前 stateVersion 一致时屏蔽远端同步，避免趁上报在途把 PodSuite 旧集拉回覆写。 */
+  private pendingStartReportVersion?: number;
 
   constructor(
     api: PodcastApiClient,
@@ -204,9 +208,14 @@ export class PodcastController {
     // 播放中每 5 秒上报一次位置，保持与 PodSuite 网页端实时同步，异常断电也能在最近位置续播。
     const progressTimer = setInterval(() => {
       const timerVersion = this.stateVersion;
-      if (this.seekingInitialPosition) return;
+      if (this.seekingInitialPosition || this.startingPlaybackCount > 0) return;
       void this.speaker.getPlaying(true).then((status) => {
-        if (status === "playing" && !this.seekingInitialPosition && timerVersion === this.stateVersion) {
+        if (
+          status === "playing"
+          && !this.seekingInitialPosition
+          && this.startingPlaybackCount === 0
+          && timerVersion === this.stateVersion
+        ) {
           void this.saveCurrentProgress("playing", undefined, {
             expectedVersion: timerVersion,
             abortIfStale: true,
@@ -225,6 +234,8 @@ export class PodcastController {
 
   /**
    * 从 PodSuite 双向同步当前节目与最新进度（供状态轮询与操作前强制同步共用）：
+   * - 本地正在起播/恢复播放（含提示音播报、倍速流准备、下发播放）或新集起播 playing 上报尚在途时，
+   *   直接保留本地新选节目，防止状态轮询趁音箱尚未切入 playing 把 PodSuite 中的旧集拉回覆写；
    * - 本地无当前节目时（冷启动/重启后），无论音箱是否正在播放均允许按 30 秒退避恢复未完成记录；
    *   仅当音箱非播放态时才置 restartOnResume，播放中重启保持 false 以读取音箱真实进度；
    * - 本地已有当前节目且音箱正在播放时，绝不用远端覆写正在发声的本地状态；
@@ -233,6 +244,9 @@ export class PodcastController {
    */
   async syncCurrentFromPodsuite(force = false, speakerStatus?: "playing" | "paused" | "idle") {
     if (typeof this.api.getCurrentProgress !== "function") return state.current;
+    if (this.startingPlaybackCount > 0 || this.pendingStartReportVersion === this.stateVersion) {
+      return state.current;
+    }
 
     if (!state.current) {
       if (!force && Date.now() - this.restoreCheckedAt < RESTORE_COOLDOWN_MS) return undefined;
@@ -396,8 +410,8 @@ export class PodcastController {
   }
 
   /** 管理页联想与待播清单直接读取 PodSuite，MiGPT 只负责转发和鉴权。 */
-  suggestPodcasts(query: string) {
-    return this.api.suggestPodcasts(query);
+  suggestPodcasts(query: string, options?: { browse?: boolean; limit?: number }) {
+    return this.api.suggestPodcasts(query, options);
   }
 
   upcomingEpisodes(episodeId: string, limit?: number) {
@@ -684,35 +698,40 @@ export class PodcastController {
   }
 
   private async startEpisode(episode: Episode, fromStart = false, announce = true) {
-    // 切换节目之前立即保存旧节目的位置，避免用户连续说“下一集”或直接点播
-    // 时还没等到 5 秒进度上报就丢失断点。
-    // 已标记完成的节目（自然播完后自动下一集）不能再保存：播放器此时停在结尾，
-    // 会把“已完成”覆盖成结尾处的“暂停”，之后按上一集就会从结尾续播而播不出声音。
-    // restartOnResume 为真时旧节目断点已来自 PodSuite 同步或暂停跳转，音箱里并非该集有效上下文，无需重复写回。
-    if (
-      !this.restartOnResume
-      && state.current
-      && state.current.episode_id !== episode.episode_id
-      && state.current.progress?.status !== "completed"
-    ) {
-      // 进度上报不应阻塞下一集的播放；网络异常时也不能让语音指令卡住。
-      this.trackPendingSave(this.saveCurrentProgress("paused"));
-    }
-    this.stateVersion += 1;
-    const startEpisodeVersion = this.stateVersion;
-    this.wakePausedUntil = 0;
-    this.seekingInitialPosition = false;
-    this.syncedAnchorPosMs = undefined;
-    this.cancelCompletion();
-    state.current = episode;
-    const position = fromStart ? 0 : resumePosition(episode);
-    if (announce) {
-      await this.enqueueSpeak(`好的，${position > 0 ? "继续播放" : "正在播放"}《${episode.podcast_title}》第${episode.season}季第${episode.episode}集。`);
-      if (startEpisodeVersion !== this.stateVersion || state.current?.episode_id !== episode.episode_id) {
-        return { handled: true };
+    this.startingPlaybackCount += 1;
+    try {
+      // 切换节目之前立即保存旧节目的位置，避免用户连续说“下一集”或直接点播
+      // 时还没等到 5 秒进度上报就丢失断点。
+      // 已标记完成的节目（自然播完后自动下一集）不能再保存：播放器此时停在结尾，
+      // 会把“已完成”覆盖成结尾处的“暂停”，之后按上一集就会从结尾续播而播不出声音。
+      // restartOnResume 为真时旧节目断点已来自 PodSuite 同步或暂停跳转，音箱里并非该集有效上下文，无需重复写回。
+      if (
+        !this.restartOnResume
+        && state.current
+        && state.current.episode_id !== episode.episode_id
+        && state.current.progress?.status !== "completed"
+      ) {
+        // 进度上报不应阻塞下一集的播放；网络异常时也不能让语音指令卡住。
+        this.trackPendingSave(this.saveCurrentProgress("paused"));
       }
+      this.stateVersion += 1;
+      const startEpisodeVersion = this.stateVersion;
+      this.wakePausedUntil = 0;
+      this.seekingInitialPosition = false;
+      this.syncedAnchorPosMs = undefined;
+      this.cancelCompletion();
+      state.current = episode;
+      const position = fromStart ? 0 : resumePosition(episode);
+      if (announce) {
+        await this.enqueueSpeak(`好的，${position > 0 ? "继续播放" : "正在播放"}《${episode.podcast_title}》第${episode.season}季第${episode.episode}集。`);
+        if (startEpisodeVersion !== this.stateVersion || state.current?.episode_id !== episode.episode_id) {
+          return { handled: true };
+        }
+      }
+      return await this.playFrom(episode, position);
+    } finally {
+      this.startingPlaybackCount = Math.max(0, this.startingPlaybackCount - 1);
     }
-    return this.playFrom(episode, position);
   }
 
   /**
@@ -728,28 +747,35 @@ export class PodcastController {
   ) {
     if (typeof this.api.saveProgress !== "function") return;
     if (version !== this.stateVersion || state.current?.episode_id !== episode.episode_id) return;
-    const pending = this.pendingPrevSave;
-    if (pending) {
-      await withTimeout(pending, 1_500);
-      if (version !== this.stateVersion || state.current?.episode_id !== episode.episode_id) return;
-    }
-    const progress = await this.api.saveProgress(episode.episode_id, {
-      position_ms: Math.max(0, Math.round(positionMs)),
-      duration_ms: durationMs ?? episode.duration_ms ?? undefined,
-      status: "playing",
-      device_id: process.env.MIGPT_DEVICE_ID || "",
-    }).catch(() => undefined);
-    if (
-      progress
-      && version === this.stateVersion
-      && state.current?.episode_id === episode.episode_id
-      && (
-        !hasValidUpdatedAt(state.current.progress?.updated_at)
-        || !progress.updated_at?.trim()
-        || compareUpdatedAt(progress.updated_at, state.current.progress?.updated_at) >= 0
-      )
-    ) {
-      state.current.progress = progress;
+    this.pendingStartReportVersion = version;
+    try {
+      const pending = this.pendingPrevSave;
+      if (pending) {
+        await withTimeout(pending, 1_500);
+        if (version !== this.stateVersion || state.current?.episode_id !== episode.episode_id) return;
+      }
+      const progress = await this.api.saveProgress(episode.episode_id, {
+        position_ms: Math.max(0, Math.round(positionMs)),
+        duration_ms: durationMs ?? episode.duration_ms ?? undefined,
+        status: "playing",
+        device_id: process.env.MIGPT_DEVICE_ID || "",
+      }).catch(() => undefined);
+      if (
+        progress
+        && version === this.stateVersion
+        && state.current?.episode_id === episode.episode_id
+        && (
+          !hasValidUpdatedAt(state.current.progress?.updated_at)
+          || !progress.updated_at?.trim()
+          || compareUpdatedAt(progress.updated_at, state.current.progress?.updated_at) >= 0
+        )
+      ) {
+        state.current.progress = progress;
+      }
+    } finally {
+      if (this.pendingStartReportVersion === version) {
+        this.pendingStartReportVersion = undefined;
+      }
     }
   }
 
@@ -759,92 +785,97 @@ export class PodcastController {
    * 播放照常进行，只在结果中提示原因。
    */
   private async playFrom(episode: Episode, position: number): Promise<PodcastHandleResult> {
-    this.stateVersion += 1;
-    const startVersion = this.stateVersion;
-    this.wakePausedUntil = 0;
-    this.seekingInitialPosition = false;
-    this.syncedAnchorPosMs = undefined;
-    this.cancelCompletion();
-    this.playStartedAt = Date.now();
-    const speed = this.desiredSpeed;
-    let fallbackReason: string | undefined;
-    const sameEpisodeStream = this.activeStream?.episodeId === episode.episode_id ? this.activeStream : undefined;
-    const sourceDuration = this.durationFrom({}, episode, sameEpisodeStream);
-    if (speed !== 1 && this.streams && sourceDuration && position >= sourceDuration - STREAM_END_MARGIN_MS) {
-      // 拖到结尾（或在最后两秒切换倍速）：按播完处理并进入下一集。
-      await this.finishEpisode(episode, await this.speaker.getPlaying(true));
-      return { handled: true };
-    }
-    if (speed !== 1 && this.streams) {
-      const stream = await this.streams.create(episode.audio_url, position, speed).catch((error: unknown) => {
-        fallbackReason = error instanceof Error ? error.message : String(error);
-        console.warn("⚠️ 倍速流创建失败，改为原速播放", fallbackReason);
-        return undefined;
-      });
-      if (startVersion !== this.stateVersion) return { handled: true };
-      if (stream) {
-        // 先登记新流再下发播放：期间到达的旧流位置因 audio_id 不同会被忽略。
-        this.activeStream = { episodeId: episode.episode_id, audioId: stream.audioId, speed, baseMs: position };
-        const total = episode.duration_ms ?? undefined;
-        const played = await this.speaker.play({
-          url: stream.url,
-          audioId: stream.audioId,
-          durationMs: total ? Math.max(0, (total - position) / speed) : null,
-        });
-        if (!played) {
-          if (startVersion === this.stateVersion) {
-            this.activeStream = undefined;
-            this.restartOnResume = true;
-          }
-          return this.fail("音频播放失败，请检查音箱和播客地址。");
-        }
-        if (startVersion !== this.stateVersion) return { handled: true };
-        this.restartOnResume = false;
-        void this.reportStartedPlayback(episode, position, total, startVersion);
-        if (total) this.scheduleCompletion(position, total);
+    this.startingPlaybackCount += 1;
+    try {
+      this.stateVersion += 1;
+      const startVersion = this.stateVersion;
+      this.wakePausedUntil = 0;
+      this.seekingInitialPosition = false;
+      this.syncedAnchorPosMs = undefined;
+      this.cancelCompletion();
+      this.playStartedAt = Date.now();
+      const speed = this.desiredSpeed;
+      let fallbackReason: string | undefined;
+      const sameEpisodeStream = this.activeStream?.episodeId === episode.episode_id ? this.activeStream : undefined;
+      const sourceDuration = this.durationFrom({}, episode, sameEpisodeStream);
+      if (speed !== 1 && this.streams && sourceDuration && position >= sourceDuration - STREAM_END_MARGIN_MS) {
+        // 拖到结尾（或在最后两秒切换倍速）：按播完处理并进入下一集。
+        await this.finishEpisode(episode, await this.speaker.getPlaying(true));
         return { handled: true };
       }
-    } else if (speed !== 1) {
-      fallbackReason = "MiGPT 未启用倍速转码";
-    }
-    if (startVersion !== this.stateVersion) return { handled: true };
-    this.activeStream = undefined;
-    const directDuration = episode.duration_ms ?? episode.progress?.duration_ms ?? undefined;
-    const played = await this.speaker.play({
-      url: episode.audio_url,
-      audioId: episode.episode_id,
-      durationMs: episode.duration_ms,
-    });
-    if (!played) {
-      if (startVersion === this.stateVersion) {
-        this.restartOnResume = true;
+      if (speed !== 1 && this.streams) {
+        const stream = await this.streams.create(episode.audio_url, position, speed).catch((error: unknown) => {
+          fallbackReason = error instanceof Error ? error.message : String(error);
+          console.warn("⚠️ 倍速流创建失败，改为原速播放", fallbackReason);
+          return undefined;
+        });
+        if (startVersion !== this.stateVersion) return { handled: true };
+        if (stream) {
+          // 先登记新流再下发播放：期间到达的旧流位置因 audio_id 不同会被忽略。
+          this.activeStream = { episodeId: episode.episode_id, audioId: stream.audioId, speed, baseMs: position };
+          const total = episode.duration_ms ?? undefined;
+          const played = await this.speaker.play({
+            url: stream.url,
+            audioId: stream.audioId,
+            durationMs: total ? Math.max(0, (total - position) / speed) : null,
+          });
+          if (!played) {
+            if (startVersion === this.stateVersion) {
+              this.activeStream = undefined;
+              this.restartOnResume = true;
+            }
+            return this.fail("音频播放失败，请检查音箱和播客地址。");
+          }
+          if (startVersion !== this.stateVersion) return { handled: true };
+          this.restartOnResume = false;
+          void this.reportStartedPlayback(episode, position, total, startVersion);
+          if (total) this.scheduleCompletion(position, total);
+          return { handled: true };
+        }
+      } else if (speed !== 1) {
+        fallbackReason = "MiGPT 未启用倍速转码";
       }
-      return this.fail("音频播放失败，请检查音箱和播客地址。");
-    }
-    if (startVersion !== this.stateVersion) return { handled: true };
-    this.restartOnResume = false;
-    if (position > 0) {
-      // 原速续播下 speaker.play 从 0 秒起播，需等 preparePlayback 完成 seek 后再放开 5 秒定时上报，避免把断点写回 0。
-      this.seekingInitialPosition = true;
-    }
-    void this.reportStartedPlayback(episode, position, directDuration, startVersion);
-    // player_play_music 返回时媒体可能还未装载；等待目标 audio_id 出现后再 seek。
-    // 新节目从头播放无需等待播放器上下文；只有续播时才需要轮询并 seek。
-    let context: Record<string, unknown> | undefined;
-    try {
-      context = position > 0 ? await this.preparePlayback(episode.episode_id, position) : undefined;
+      if (startVersion !== this.stateVersion) return { handled: true };
+      this.activeStream = undefined;
+      const directDuration = episode.duration_ms ?? episode.progress?.duration_ms ?? undefined;
+      const played = await this.speaker.play({
+        url: episode.audio_url,
+        audioId: episode.episode_id,
+        durationMs: episode.duration_ms,
+      });
+      if (!played) {
+        if (startVersion === this.stateVersion) {
+          this.restartOnResume = true;
+        }
+        return this.fail("音频播放失败，请检查音箱和播客地址。");
+      }
+      if (startVersion !== this.stateVersion) return { handled: true };
+      this.restartOnResume = false;
+      if (position > 0) {
+        // 原速续播下 speaker.play 从 0 秒起播，需等 preparePlayback 完成 seek 后再放开 5 秒定时上报，避免把断点写回 0。
+        this.seekingInitialPosition = true;
+      }
+      void this.reportStartedPlayback(episode, position, directDuration, startVersion);
+      // player_play_music 返回时媒体可能还未装载；等待目标 audio_id 出现后再 seek。
+      // 新节目从头播放无需等待播放器上下文；只有续播时才需要轮询并 seek。
+      let context: Record<string, unknown> | undefined;
+      try {
+        context = position > 0 ? await this.preparePlayback(episode.episode_id, position) : undefined;
+      } finally {
+        if (startVersion === this.stateVersion) {
+          this.seekingInitialPosition = false;
+        }
+      }
+      if (startVersion !== this.stateVersion) return { handled: true };
+      const reportedDuration = contextNumber(context || {}, ["duration_ms", "duration", "audio_length", "length"]);
+      const duration = reportedDuration && reportedDuration > 0 ? reportedDuration : episode.duration_ms ?? undefined;
+      if (duration) this.scheduleCompletion(position, duration);
+      return fallbackReason
+        ? { handled: true, failed: true, text: `${fallbackReason}，已按原速播放。` }
+        : { handled: true };
     } finally {
-      if (startVersion === this.stateVersion) {
-        this.seekingInitialPosition = false;
-      }
+      this.startingPlaybackCount = Math.max(0, this.startingPlaybackCount - 1);
     }
-    if (startVersion !== this.stateVersion) return { handled: true };
-    const reportedDuration = contextNumber(context || {}, ["duration_ms", "duration", "audio_length", "length"]);
-    const duration = reportedDuration && reportedDuration > 0 ? reportedDuration : episode.duration_ms ?? undefined;
-    if (duration) this.scheduleCompletion(position, duration);
-    return fallbackReason
-      ? { handled: true, failed: true, text: `${fallbackReason}，已按原速播放。` }
-      : { handled: true };
   }
 
   /**
@@ -1057,26 +1088,31 @@ export class PodcastController {
       const result = await this.playFrom(state.current, resumePosition(state.current));
       return result.failed ? result : this.reply("继续播放。", false);
     }
-    this.stateVersion += 1;
-    const resumeVersion = this.stateVersion;
-    this.syncedAnchorPosMs = undefined;
-    const resumed = await this.speaker.setPlaying(true);
-    if (!resumed) return this.fail("继续播放失败，请检查音箱状态。");
-    if (resumeVersion !== this.stateVersion) return this.reply("继续播放。", false);
-    // 若存在在途唤醒暂停保存，先短暂等待其落盘再发 playing，防止旧 paused 晚到覆写刚恢复的 playing。
-    const pending = this.pendingPrevSave;
-    if (pending) {
-      await withTimeout(pending, 1_500);
+    this.startingPlaybackCount += 1;
+    try {
+      this.stateVersion += 1;
+      const resumeVersion = this.stateVersion;
+      this.syncedAnchorPosMs = undefined;
+      const resumed = await this.speaker.setPlaying(true);
+      if (!resumed) return this.fail("继续播放失败，请检查音箱状态。");
       if (resumeVersion !== this.stateVersion) return this.reply("继续播放。", false);
+      // 若存在在途唤醒暂停保存，先短暂等待其落盘再发 playing，防止旧 paused 晚到覆写刚恢复的 playing。
+      const pending = this.pendingPrevSave;
+      if (pending) {
+        await withTimeout(pending, 1_500);
+        if (resumeVersion !== this.stateVersion) return this.reply("继续播放。", false);
+      }
+      const progress = await this.saveCurrentProgress("playing", undefined, {
+        expectedVersion: resumeVersion,
+        abortIfStale: true,
+      });
+      if (progress?.duration_ms && resumeVersion === this.stateVersion) {
+        this.scheduleCompletion(progress.position_ms, progress.duration_ms);
+      }
+      return this.reply("继续播放。", false);
+    } finally {
+      this.startingPlaybackCount = Math.max(0, this.startingPlaybackCount - 1);
     }
-    const progress = await this.saveCurrentProgress("playing", undefined, {
-      expectedVersion: resumeVersion,
-      abortIfStale: true,
-    });
-    if (progress?.duration_ms && resumeVersion === this.stateVersion) {
-      this.scheduleCompletion(progress.position_ms, progress.duration_ms);
-    }
-    return this.reply("继续播放。", false);
   }
 
   private async stop() {
