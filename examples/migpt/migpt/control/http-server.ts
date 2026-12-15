@@ -249,9 +249,10 @@ export class ControlServer {
   }
 
   private async playerStatus() {
+    const status = await this.speaker.getPlaying(true);
     return {
-      status: await this.speaker.getPlaying(true),
-      current: await this.controller.currentForStatus(),
+      status,
+      current: await this.controller.currentForStatus(status),
       playback: this.controller.playbackForStatus(await this.speaker.getPlaybackContext().catch(() => ({}))),
       speed: this.controller.speed,
       timer_until: this.controller.timerUntil || null,

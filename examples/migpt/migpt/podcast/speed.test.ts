@@ -54,7 +54,8 @@ function createHarness(options: { streamFails?: boolean; contextDelayMs?: number
     async saveProgress(episodeId: string, progress: Omit<Progress, "episode_id">) {
       const result = { episode_id: episodeId, ...progress };
       saved.push(result);
-      episode.progress = result;
+      if (episodeId === episode.episode_id) episode.progress = result;
+      else if (episodeId === nextEpisode.episode_id) nextEpisode.progress = result;
       return result;
     },
   } as unknown as PodcastApiClient;
@@ -255,9 +256,13 @@ test("切换到下一集时，读取上下文较慢也能保存上一集的断�
   h.setContext({ audio_id: "episode-1", position: 90_000 });
   await h.controller.playEpisode("episode-2");
   await new Promise((resolve) => setTimeout(resolve, 50));
-  const previous = h.saved.filter((item) => item.episode_id === "episode-1").at(-1);
+  const previous = h.saved.filter((item) => item.episode_id === "episode-1" && item.status === "paused").at(-1);
   assert.equal(previous?.position_ms, 90_000);
-  assert.equal(h.saved.some((item) => item.episode_id === "episode-2"), false);
+  // 下一集起播会立即上报 0ms playing，但不能把上一集的暂停断点误写给下一集。
+  assert.equal(
+    h.saved.some((item) => item.episode_id === "episode-2" && (item.status === "paused" || item.position_ms === 90_000)),
+    false,
+  );
 });
 
 test("倍速播放自然播完并自动下一集后，上一集保持已完成，不被结尾处的断点覆盖", async () => {
@@ -275,7 +280,11 @@ test("倍速播放自然播完并自动下一集后，上一集保持已完成�
   assert.deepEqual(h.completed, ["episode-1"]);
   assert.equal(h.controller.current?.episode_id, "episode-2", "应自动播放下一集");
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(h.saved.some((item) => item.episode_id === "episode-1"), false, "已完成的上一集不能再被保存为暂停");
+  assert.equal(
+    h.saved.some((item) => item.episode_id === "episode-1" && item.status === "paused"),
+    false,
+    "已完成的上一集不能再被保存为暂停",
+  );
   assert.equal(h.episode.progress?.status, "completed");
 
   // 按上一集：已完成的节目从头开始。

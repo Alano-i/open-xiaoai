@@ -143,3 +143,80 @@ test("GET /api/migpt/v1/episodes/:id/played 与 POST /api/migpt/v1/player/play �
     await new Promise<void>((resolve) => rawServer.close(() => resolve()));
   }
 });
+
+test("GET /api/migpt/v1/status 仅查询一次音箱播放态并透传给 currentForStatus", async () => {
+  const getPlayingCalls: Array<boolean | undefined> = [];
+  const currentStatusArgs: Array<string | undefined> = [];
+  const episode = {
+    episode_id: "ep-1069",
+    podcast_id: "pod-1",
+    podcast_title: "灵境行者",
+    title: "第1069集",
+    season: 10,
+    episode: 1069,
+    audio_url: "https://example.com/1069.mp3",
+    duration_ms: 300_000,
+    progress: { episode_id: "ep-1069", position_ms: 95_000, duration_ms: 300_000, status: "paused" },
+  };
+  const controller = {
+    speed: 1,
+    timerUntil: undefined,
+    async currentForStatus(speakerStatus?: "playing" | "paused" | "idle") {
+      currentStatusArgs.push(speakerStatus);
+      return episode;
+    },
+    playbackForStatus(context: Record<string, unknown>) {
+      return { ...context, position_ms: 95_000, duration_ms: 300_000 };
+    },
+  } as unknown as PodcastController;
+  const speaker = {
+    async getPlaying(sync?: boolean) {
+      getPlayingCalls.push(sync);
+      return "paused" as const;
+    },
+    async getPlaybackContext() {
+      return { position: 10_000, duration: 999_000 };
+    },
+  } as unknown as PodcastSpeaker;
+
+  const config: MigptRuntimeConfig = {
+    host: "127.0.0.1",
+    port: 0,
+    apiToken: "",
+    podsuiteUrl: "http://podsuite.local",
+    podsuiteToken: "",
+    openai: { baseURL: "", apiKey: "", model: "" },
+    prompt: { system: "" },
+    devices: [],
+  };
+  const control = new ControlServer(
+    config,
+    {} as JsonStore<MigptRuntimeConfig>,
+    controller,
+    speaker,
+    { list: () => [] } as unknown as ConversationStore,
+    ".",
+  );
+  const rawServer = (control as unknown as { server: Server }).server;
+  await new Promise<void>((resolve) => rawServer.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = rawServer.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const res = await fetch(`${baseUrl}/api/migpt/v1/status`);
+    assert.equal(res.status, 200);
+    const data = (await res.json()) as {
+      status: string;
+      current: { episode_id: string };
+      playback: { position_ms: number; duration_ms: number };
+    };
+    assert.equal(data.status, "paused");
+    assert.equal(data.current.episode_id, "ep-1069");
+    assert.equal(data.playback.position_ms, 95_000);
+    assert.equal(data.playback.duration_ms, 300_000);
+    assert.deepEqual(getPlayingCalls, [true]);
+    assert.deepEqual(currentStatusArgs, ["paused"]);
+  } finally {
+    await new Promise<void>((resolve) => rawServer.close(() => resolve()));
+  }
+});

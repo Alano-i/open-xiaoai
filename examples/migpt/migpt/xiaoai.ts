@@ -405,7 +405,7 @@ class OpenXiaoAIEngine extends MiGPTEngine {
       // “唤醒只压低音量、播客仍在播放”的原因。
       let ok = false;
       try {
-        ok = this.podcastController ? await this.podcastController.pauseForWake() : false;
+        ok = this.podcastController ? await this.podcastController.pauseForWake(mediaWasPlaying) : false;
       } catch (error) {
         console.warn("⚠️ 保存播客进度时出错", error);
       }
